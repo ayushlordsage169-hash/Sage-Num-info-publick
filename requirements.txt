@@ -1,4 +1,6 @@
+# Vercel installs these automatically for a Flask app in api/. Gunicorn is not
+# needed there (the platform provides its own server); install it only when
+# running on a VPS/Docker.
 flask>=3.0.0
 requests>=2.31.0
 phonenumbers>=8.13.0
-gunicorn>=21.2.0

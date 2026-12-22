@@ -105,24 +105,85 @@ Sample response (no providers configured):
 `null` + `unavailable[]` is deliberate: your bot can say "carrier confirmed" or
 "not available" truthfully instead of printing a blank table.
 
-## Run it
+## Layout (deploy-ready as-is)
+
+```
+main.py            the application (Flask app object: `app`)
+api/index.py       serverless entrypoint — re-exports `app`
+requirements.txt
+vercel.json        routes every path to the function
+.env.example
+```
+
+## Run it locally
 
 ```bash
-cd app
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env          # optional: fill in provider keys
 set -a && source .env && set +a
 
-# dev
 python3 main.py               # http://0.0.0.0:8000
-
-# production
-gunicorn -w 2 -b 0.0.0.0:8000 main:app
 ```
 
-Docker-free, no database server needed — reports live in SQLite next to `main.py`
-(override with `DB_PATH`).
+On a VPS / Docker, add gunicorn (`pip install gunicorn`) and use
+`gunicorn -w 2 -b 0.0.0.0:8000 main:app`. Vercel provides its own server, so
+gunicorn is not in `requirements.txt`.
+
+## Deploy to Vercel
+
+```bash
+npm i -g vercel     # once
+vercel              # preview deployment
+vercel --prod       # production
+```
+
+Nothing to configure: `vercel.json` rewrites everything to `api/index.py`, which
+imports `app` from `main.py`. Set provider keys (optional) under
+**Project → Settings → Environment Variables**, then redeploy.
+
+### Why you were getting `500 FUNCTION_INVOCATION_FAILED`
+
+That code is not your route returning 500 — it means the function **crashed before
+it finished importing**, so Vercel had nothing to route to and no traceback to show.
+
+The cause was one line at module level:
+
+```python
+else:
+    init_db()          # ran on import
+```
+
+`init_db()` opened `reports.sqlite3` next to `main.py`. On Vercel the code directory
+is **read-only** (only `/tmp` is writable), so `sqlite3.connect()` raised
+`sqlite3.OperationalError: unable to open database file` during import, the WSGI
+module never loaded, and every request became `FUNCTION_INVOCATION_FAILED`.
+
+Fixed in three places:
+
+1. `DB_PATH` resolution falls back to `tempfile.gettempdir()` on serverless/read-only hosts.
+2. `init_db()` is **lazy** — called on first use, never at import — and returns
+   `False` instead of raising, so a broken store can only disable the reputation
+   layer, never the API.
+3. `reputation_layer()` and the `/v1/report` route handle the no-store case
+   (`reputation: null`, `503 reports_unavailable`) instead of throwing.
+   `GET /health` now reports `report_store.ready` so you can see this at a glance.
+
+### Caveat: reports do not persist on Vercel
+
+`/tmp` is per-instance and wiped on cold start, and you may have several instances
+running at once — so a report written by one request is not reliably visible to the
+next. Lookups (`/v1/number`, `/v1/batch`) are unaffected; only the crowd-reputation
+layer is. Persistent options, in order of effort:
+
+- **Postgres** (Neon / Supabase free tier) — set `DATABASE_URL`; the report layer is
+  ~30 lines, I can swap SQLite for Postgres on request.
+- **A host with a real disk** — Render/Railway/Fly with a volume mounted, or any
+  small VPS, then `DB_PATH=/data/reports.sqlite3`.
+- Keep Vercel for lookups and accept that reputation is per-instance.
+
+Docker-free, no database server needed for a single-instance deployment — reports
+live in SQLite next to `main.py` (override with `DB_PATH`).
 
 ## If you need identity for a specific number
 

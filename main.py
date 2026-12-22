@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from collections import defaultdict, deque
@@ -53,10 +54,25 @@ HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT", "6"))
 CACHE_TTL = int(os.getenv("CACHE_TTL", "21600"))
 RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "60"))
 MAX_BATCH = int(os.getenv("MAX_BATCH", "25"))
-DB_PATH = os.getenv(
-    "DB_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports.sqlite3"),
-)
+def _resolve_db_path() -> str:
+    """Pick a writable location for the SQLite report store.
+
+    Serverless hosts (Vercel, Lambda, Cloud Run) mount the code directory
+    read-only and only offer /tmp as scratch space. Opening SQLite in the code
+    directory there raises "unable to open database file" at import time, which
+    the platform surfaces as FUNCTION_INVOCATION_FAILED rather than a normal
+    500 — the function never finishes importing.
+    """
+    explicit = os.getenv("DB_PATH", "").strip()
+    if explicit:
+        return explicit
+    app_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME") or not os.access(app_dir, os.W_OK):
+        return os.path.join(tempfile.gettempdir(), "number-info-reports.sqlite3")
+    return os.path.join(app_dir, "reports.sqlite3")
+
+
+DB_PATH = _resolve_db_path()
 
 # ---------------------------------------------------------------------------
 # provider credentials (all optional; any missing key just disables that layer)
@@ -321,6 +337,9 @@ def _is_enabled(name: str) -> bool:
 # layer 3 — your own crowd reports (SQLite)
 # ---------------------------------------------------------------------------
 _db_lock = threading.Lock()
+_init_lock = threading.Lock()
+_db_ready = False
+_db_error: Optional[str] = None
 
 
 def db() -> sqlite3.Connection:
@@ -329,40 +348,78 @@ def db() -> sqlite3.Connection:
     return conn
 
 
-def init_db() -> None:
-    with db() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS reports (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                e164 TEXT NOT NULL,
-                tag TEXT NOT NULL,
-                note TEXT,
-                reporter TEXT,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_e164 ON reports(e164)")
+def init_db(force: bool = False) -> bool:
+    """Create the reports table. Returns False instead of raising.
+
+    Called lazily from the functions that need the table, never at import time:
+    a read-only or exhausted filesystem must degrade the reputation layer, not
+    kill the whole function.
+    """
+    global _db_ready, _db_error
+    if _db_ready and not force:
+        return True
+    with _init_lock:
+        if _db_ready and not force:
+            return True
+        try:
+            with db() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS reports (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        e164 TEXT NOT NULL,
+                        tag TEXT NOT NULL,
+                        note TEXT,
+                        reporter TEXT,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_reports_e164 ON reports(e164)")
+            _db_ready = True
+            _db_error = None
+            log.info("report store ready at %s", DB_PATH)
+        except (sqlite3.Error, OSError) as exc:
+            _db_ready = False
+            _db_error = str(exc)
+            log.warning("report store unavailable at %s (%s) - reputation layer disabled",
+                        DB_PATH, exc)
+        return _db_ready
 
 
-def add_report(e164: str, tag: str, note: Optional[str], reporter: Optional[str]) -> Dict[str, Any]:
+def db_status() -> Dict[str, Any]:
+    return {"ready": _db_ready, "path": DB_PATH, "error": _db_error}
+
+
+def add_report(e164: str, tag: str, note: Optional[str], reporter: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not init_db():
+        return None
     now = datetime.now(dt_timezone.utc).isoformat()
-    with _db_lock, db() as conn:
-        cur = conn.execute(
-            "INSERT INTO reports(e164, tag, note, reporter, created_at) VALUES (?,?,?,?,?)",
-            (e164, tag[:40], (note or "")[:500], (reporter or "")[:80], now),
-        )
-        return {"id": cur.lastrowid, "e164": e164, "tag": tag, "created_at": now}
+    try:
+        with _db_lock, db() as conn:
+            cur = conn.execute(
+                "INSERT INTO reports(e164, tag, note, reporter, created_at) VALUES (?,?,?,?,?)",
+                (e164, tag[:40], (note or "")[:500], (reporter or "")[:80], now),
+            )
+            return {"id": cur.lastrowid, "e164": e164, "tag": tag, "created_at": now}
+    except sqlite3.Error as exc:
+        log.warning("could not store report: %s", exc)
+        return None
 
 
 def reputation_layer(e164: str) -> Optional[Dict[str, Any]]:
-    with db() as conn:
-        rows = conn.execute(
-            "SELECT tag, COUNT(*) AS n, MAX(created_at) AS last_seen "
-            "FROM reports WHERE e164 = ? GROUP BY tag ORDER BY n DESC",
-            (e164,),
-        ).fetchall()
+    if not init_db():
+        return None  # no report store on this host: reputation is simply absent
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT tag, COUNT(*) AS n, MAX(created_at) AS last_seen "
+                "FROM reports WHERE e164 = ? GROUP BY tag ORDER BY n DESC",
+                (e164,),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        log.warning("reputation lookup failed for %s: %s", e164, exc)
+        return None
     if not rows:
         return None
     tags = [{"tag": r["tag"], "count": r["n"]} for r in rows]
@@ -558,6 +615,7 @@ def home() -> Any:
 
 @app.get("/health")
 def health() -> Any:
+    db_ok = init_db()  # cheap after the first call; makes /health a real probe
     return jsonify({
         "status": "ok",
         "layers": {
@@ -566,8 +624,9 @@ def health() -> Any:
             "numverify": bool(NUMVERIFY_KEY),
             "veriphone": bool(VERIPHONE_KEY),
             "abstract": bool(ABSTRACT_KEY),
-            "local_reports": True,
+            "local_reports": db_ok,
         },
+        "report_store": db_status(),
     })
 
 
@@ -612,6 +671,13 @@ def v1_report() -> Any:
     if not parsed.get("ok"):
         return jsonify({"error": "invalid_number"}), 400
     saved = add_report(parsed["e164"], tag, body.get("note"), body.get("reporter"))
+    if saved is None:
+        return jsonify({
+            "ok": False,
+            "error": "reports_unavailable",
+            "message": "This host has no writable report store. Set DB_PATH to writable "
+                       "storage (or point it at a volume) to collect reports.",
+        }), 503
     return jsonify({"ok": True, "report": saved})
 
 
@@ -623,5 +689,5 @@ def not_found(_: Any) -> Any:
 if __name__ == "__main__":
     init_db()
     app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8000")), debug=False)
-else:
-    init_db()
+# No import-time side effects: the report store is initialised lazily on first
+# use so a read-only filesystem can never break the WSGI import.
