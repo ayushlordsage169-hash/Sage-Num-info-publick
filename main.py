@@ -4,7 +4,7 @@ import requests
 
 app = FastAPI()
 
-UPSTREAM = "https://api.unknowns.app/api/lookup"
+UPSTREAM = "https://icmr-hitek-search-api.vercel.app/search"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
@@ -17,10 +17,9 @@ def sage_info(num: str):
     try:
         r = requests.get(
             UPSTREAM,
-            params={"number": num},
+            params={"q": num, "limit": 10},
             headers=HEADERS,
-            timeout=20,
-            verify=True
+            timeout=20
         )
         r.raise_for_status()
         data = r.json()
@@ -29,14 +28,17 @@ def sage_info(num: str):
     except ValueError as e:
         return JSONResponse({"error": "bad_json", "detail": str(e)}, status_code=502)
 
+    matches = data.get("matches") or data.get("results") or []
+    first = matches[0] if matches else {}
+
     return {
         "number": num,
-        "found": data.get("found", False),
-        "name": (data.get("names") or [None])[0],
-        "father_name": (data.get("father_names") or [None])[0],
-        "address": (data.get("addresses") or [None])[0],
-        "alt_numbers": [p for p in data.get("phones", []) if p != num],
-        "regions": data.get("regions", []),
+        "found": bool(matches),
+        "name": first.get("name"),
+        "father_name": first.get("fname") or first.get("father_name"),
+        "address": first.get("address"),
+        "alt_numbers": [first.get("alt")] if first.get("alt") else [],
+        "circle": first.get("circle"),
         "raw": data
     }
 
