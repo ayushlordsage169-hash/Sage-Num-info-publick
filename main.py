@@ -1,21 +1,34 @@
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-import httpx
+import requests
 
 app = FastAPI()
 
+UPSTREAM = "https://api.unknowns.app/api/lookup"
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+    "Accept": "application/json",
+    "Connection": "close"
+}
+
 @app.get("/sage_info")
-async def sage_info(num: str):
-    async with httpx.AsyncClient(timeout=20) as client:
-        try:
-            r = await client.get(
-                "https://api.unknowns.app/api/lookup",
-                params={"number": num}
-            )
-            r.raise_for_status()
-            data = r.json()
-        except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=502)
+def sage_info(num: str):
+    try:
+        r = requests.get(
+            UPSTREAM,
+            params={"number": num},
+            headers=HEADERS,
+            timeout=20,
+            verify=True
+        )
+        r.raise_for_status()
+        data = r.json()
+    except requests.exceptions.RequestException as e:
+        return JSONResponse({"error": str(e)}, status_code=502)
+    except ValueError as e:
+        return JSONResponse({"error": "bad_json", "detail": str(e)}, status_code=502)
+
     return {
         "number": num,
         "found": data.get("found", False),
